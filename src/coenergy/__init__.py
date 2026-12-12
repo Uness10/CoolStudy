@@ -5,6 +5,10 @@ The package is organised in small modules imported by the report notebook:
 * :mod:`coenergy.config` - constants, labels and data location.
 * :mod:`coenergy.data` - loading the ``quentin_house`` simulations into a typed container.
 * :mod:`coenergy.eda` - exploratory statistics and figures.
+* :mod:`coenergy.models` - PyTorch models with per-family physical heads.
+* :mod:`coenergy.training` - split, loss, GPU training loop and checkpoints.
+* :mod:`coenergy.experiments` - training recipes shared by the notebook and the CLI.
+* :mod:`coenergy.metrics` - metrics per indicator and per family.
 """
 
 from coenergy.config import CDT_LABELS, default_data_dir, default_data_source

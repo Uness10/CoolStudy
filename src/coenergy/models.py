@@ -7,6 +7,11 @@ indicator expressing the model's own uncertainty.
 
 The output order is always ``[HLC, HLC_mit, HLC_ext, tau_b, tau_n, tau_inf]``, as
 in :attr:`coenergy.data.ThermalDataset.indicators`.
+
+Design: a shared encoder reads the time series, then one small head per indicator
+family turns the shared features into that family's indicators. The ``Hb`` head
+predicts ``HLC_mit`` and ``HLC_ext``; ``HLC`` is never predicted directly but
+computed as their sum, so the constraint ``HLC = HLC_mit + HLC_ext`` holds exactly.
 """
 
 from __future__ import annotations
@@ -49,18 +54,27 @@ class TargetStats:
     @classmethod
     def from_indicators(cls, indicators: torch.Tensor) -> TargetStats:
         """Compute the statistics on a training set of indicators."""
-        return cls(mean=indicators.double().mean(dim=0).float())
+        return cls(mean=indicators.double().mean(dim=0).float().cpu())
 
 
 class InputEncoder(nn.Module):
     """Turn raw ``T_int`` and ``U`` into normalised channels.
 
-    Channels: ``(T - T0) / 5``, ``U / 8 kW`` and ``dT/dt`` in K/h divided by 5.
+    Channels:
+
+    1. ``(T - T0) / 5``: indoor temperature, relative to the common initial state.
+    2. ``U / 8 kW``: injected power.
+    3. ``dT/dt / 5``: temperature slope in K/h (reveals the fast air dynamics).
+    4. ``t / 8 h``: elapsed time. Convolutions and pooling are blind to absolute
+       time, yet the response to a switch depends on how charged the walls already are.
+    5. ``E(t) / 64 kWh``: cumulative injected energy. ``T`` against ``E`` is the
+       building's apparent heat capacity, a direct handle on the inertia.
+
     Normalisation constants are fixed physical scales (not learnt from data), so
     the model behaves the same whatever subset it was trained on.
     """
 
-    n_channels = 3
+    n_channels = 5
 
     def __init__(self, t0: float = 4.3, t_scale: float = 5.0, u_scale: float = 8000.0) -> None:
         super().__init__()
@@ -68,55 +82,87 @@ class InputEncoder(nn.Module):
         self.dt_hours = TIME_STEP_MINUTES / 60
 
     def forward(self, temperature: torch.Tensor, excitation: torch.Tensor) -> torch.Tensor:
-        """Return a ``(B, 3, T)`` tensor."""
+        """Return a ``(B, 5, T)`` tensor."""
+        n_steps = temperature.shape[-1]
+        duration = n_steps * self.dt_hours
         t = (temperature - self.t0) / self.t_scale
         u = excitation / self.u_scale
         dtdt = torch.diff(temperature, dim=-1, prepend=temperature[:, :1]) / self.dt_hours
-        return torch.stack([t, u, dtdt / self.t_scale], dim=1)
+        time = torch.arange(n_steps, device=temperature.device, dtype=temperature.dtype)
+        time = (time * self.dt_hours / duration).expand_as(temperature)
+        energy = torch.cumsum(u, dim=-1) * self.dt_hours / duration
+        return torch.stack([t, u, dtdt / self.t_scale, time, energy], dim=1)
 
 
-class PhysicalHead(nn.Module):
-    """Map a feature vector to indicators that satisfy the physics by construction.
+def _mlp(in_features: int, hidden: int, out_features: int) -> nn.Sequential:
+    return nn.Sequential(nn.Linear(in_features, hidden), nn.GELU(), nn.Linear(hidden, out_features))
 
-    * ``HLC_mit`` and ``HLC_ext`` are positive (exponential of a raw output) and
-      ``HLC`` is their sum, so ``HLC = sum(Hb)`` holds exactly.
-    * ``tau_n`` is positive, ``tau_inf = tau_n + d1`` and ``tau_b = tau_inf + d2``
-      with ``d1, d2 > 0``, so ``tau_n < tau_inf < tau_b`` always holds.
-    * Optionally a log-variance per indicator (heteroscedastic uncertainty).
+
+class FamilyHeads(nn.Module):
+    """One head per indicator family, physics satisfied by construction.
+
+    * ``Hb`` head: ``HLC_mit`` and ``HLC_ext`` are positive (exponential of a raw
+      output) and ``HLC`` is their sum, so ``HLC = sum(Hb)`` holds exactly. Since
+      ``HLC`` has no parameters of its own, the ``HLC`` family loss trains the
+      ``Hb`` head too: the sum is learnt jointly with its parts.
+    * ``CDT`` head: ``tau_n`` is positive, ``tau_inf = tau_n + d1`` and
+      ``tau_b = tau_inf + d2`` with ``d1, d2 > 0``, so ``tau_n < tau_inf < tau_b``.
+    * Each head also predicts a log-variance per indicator of its family
+      (heteroscedastic uncertainty), when ``with_uncertainty`` is set.
+
+    The heads run in float32 even under mixed precision: exponentials and
+    logarithms of physical quantities do not fit comfortably in float16.
     """
 
-    def __init__(self, in_features: int, stats: TargetStats, with_uncertainty: bool = True) -> None:
+    def __init__(
+        self,
+        in_features: int,
+        stats: TargetStats,
+        hidden: int = 64,
+        with_uncertainty: bool = True,
+    ) -> None:
         super().__init__()
-        self.raw = nn.Linear(in_features, 5)
-        self.log_var = nn.Linear(in_features, N_INDICATORS) if with_uncertainty else None
-        mean = stats.mean
-        # Start from the average building: raw outputs are log-quantities.
-        init = torch.stack(
+        self.with_uncertainty = with_uncertainty
+        # Hb head: HLC_mit, HLC_ext (+ log-variances of HLC, HLC_mit, HLC_ext).
+        self.hb = _mlp(in_features, hidden, 5 if with_uncertainty else 2)
+        # CDT head: three raw log-quantities (+ log-variances of tau_b, tau_n, tau_inf).
+        self.cdt = _mlp(in_features, hidden, 6 if with_uncertainty else 3)
+        mean = stats.mean.float()
+        hb_init = torch.stack([mean[1].log(), mean[2].log()])
+        cdt_init = torch.stack(
             [
-                mean[1].log(),  # HLC_mit
-                mean[2].log(),  # HLC_ext
                 mean[4].log(),  # tau_n
                 (mean[5] - mean[4]).clamp_min(1e-3).log(),  # tau_inf - tau_n
                 (mean[3] - mean[5]).clamp_min(1e-3).log(),  # tau_b - tau_inf
             ]
         )
+        # Start from the average building: raw outputs are log-quantities.
         with torch.no_grad():
-            self.raw.weight.mul_(0.1)
-            self.raw.bias.copy_(init)
-            if self.log_var is not None:
-                self.log_var.weight.mul_(0.1)
-                self.log_var.bias.fill_(-2.0)
+            for head, init in ((self.hb, hb_init), (self.cdt, cdt_init)):
+                last = head[-1]
+                last.weight.mul_(0.1)
+                last.bias.zero_()
+                last.bias[: len(init)].copy_(init)
+                if with_uncertainty:
+                    last.bias[len(init) :].fill_(-2.0)
 
     def forward(self, features: torch.Tensor) -> Prediction:
         """Return indicators ordered ``[HLC, HLC_mit, HLC_ext, tau_b, tau_n, tau_inf]``."""
-        raw = self.raw(features).clamp(-20, 20)
-        hb = raw[:, 0:2].exp()
-        tau_n = raw[:, 2].exp()
-        tau_inf = tau_n + raw[:, 3].exp()
-        tau_b = tau_inf + raw[:, 4].exp()
-        hlc = hb.sum(dim=1)
-        indicators = torch.stack([hlc, hb[:, 0], hb[:, 1], tau_b, tau_n, tau_inf], dim=1)
-        log_var = None if self.log_var is None else self.log_var(features).clamp(-12, 6)
+        with torch.autocast(device_type=features.device.type, enabled=False):
+            features = features.float()
+            hb_out = self.hb(features)
+            cdt_out = self.cdt(features)
+            hb = hb_out[:, :2].clamp(-20, 20).exp()
+            raw_tau = cdt_out[:, :3].clamp(-20, 20)
+            tau_n = raw_tau[:, 0].exp()
+            tau_inf = tau_n + raw_tau[:, 1].exp()
+            tau_b = tau_inf + raw_tau[:, 2].exp()
+            hlc = hb.sum(dim=1)
+            indicators = torch.stack([hlc, hb[:, 0], hb[:, 1], tau_b, tau_n, tau_inf], dim=1)
+            log_var = None
+            if self.with_uncertainty:
+                # Columns: HLC, HLC_mit, HLC_ext | tau_b, tau_n, tau_inf.
+                log_var = torch.cat([hb_out[:, 2:5], cdt_out[:, 3:6]], dim=1).clamp(-12, 6)
         return Prediction(indicators, log_var)
 
 
@@ -141,19 +187,21 @@ class ResidualBlock(nn.Module):
 
 
 class TCNRegressor(nn.Module):
-    """Temporal convolutional network with a physics-constrained head (option B).
+    """Temporal convolutional network with per-family physical heads (option B).
 
     A strided stem halves the sequence (240 -> 120 points, 4 min resolution), then
     residual blocks with dilations ``1, 2, 4, ...`` give a receptive field covering
-    the whole 8 h window. Global average and max pooling summarise the sequence,
-    and :class:`PhysicalHead` produces the indicators.
+    the whole 8 h window. Global average and max pooling, plus the last time step
+    (the state reached at the end of the test), summarise the sequence, and
+    :class:`FamilyHeads` produces the indicators.
 
     Args:
-        stats: Training-set statistics used to initialise the head.
+        stats: Training-set statistics used to initialise the heads.
         channels: Width of the convolutional layers.
         n_blocks: Number of residual blocks (dilation doubles at each block).
         kernel_size: Convolution kernel size.
         dropout: Dropout rate inside the blocks.
+        hidden: Width of the shared dense layer (each family head uses half of it).
         with_uncertainty: Predict a log-variance per indicator.
     """
 
@@ -164,6 +212,7 @@ class TCNRegressor(nn.Module):
         n_blocks: int = 6,
         kernel_size: int = 5,
         dropout: float = 0.0,
+        hidden: int = 128,
         with_uncertainty: bool = True,
     ) -> None:
         super().__init__()
@@ -176,14 +225,14 @@ class TCNRegressor(nn.Module):
         self.blocks = nn.Sequential(
             *[ResidualBlock(channels, kernel_size, 2**i, dropout) for i in range(n_blocks)]
         )
-        self.mlp = nn.Sequential(nn.Linear(2 * channels, 128), nn.GELU())
-        self.head = PhysicalHead(128, stats, with_uncertainty)
+        self.shared = nn.Sequential(nn.Linear(3 * channels, hidden), nn.GELU())
+        self.heads = FamilyHeads(hidden, stats, hidden // 2, with_uncertainty)
 
     def forward(self, temperature: torch.Tensor, excitation: torch.Tensor) -> Prediction:
         """Predict the indicators of a batch of simulations."""
         x = self.blocks(self.stem(self.inputs(temperature, excitation)))
-        pooled = torch.cat([x.mean(dim=-1), x.amax(dim=-1)], dim=1)
-        return self.head(self.mlp(pooled))
+        pooled = torch.cat([x.mean(dim=-1), x.amax(dim=-1), x[..., -1]], dim=1)
+        return self.heads(self.shared(pooled))
 
 
 class MLPRegressor(nn.Module):
@@ -205,11 +254,11 @@ class MLPRegressor(nn.Module):
             nn.Linear(hidden, hidden),
             nn.GELU(),
         )
-        self.head = PhysicalHead(hidden, stats, with_uncertainty)
+        self.heads = FamilyHeads(hidden, stats, hidden // 2, with_uncertainty)
 
     def forward(self, temperature: torch.Tensor, excitation: torch.Tensor) -> Prediction:
         """Predict the indicators of a batch of simulations."""
-        return self.head(self.net(self.inputs(temperature, excitation)))
+        return self.heads(self.net(self.inputs(temperature, excitation)))
 
 
 class MeanBaseline(nn.Module):
@@ -222,6 +271,18 @@ class MeanBaseline(nn.Module):
     def forward(self, temperature: torch.Tensor, excitation: torch.Tensor) -> Prediction:
         """Return the mean indicators for every simulation."""
         return Prediction(self.mean.expand(temperature.shape[0], -1).clone())
+
+
+#: Models that :func:`build_model` and the checkpoints know by name.
+MODEL_CLASSES: dict[str, type[nn.Module]] = {
+    "TCNRegressor": TCNRegressor,
+    "MLPRegressor": MLPRegressor,
+}
+
+
+def build_model(name: str, stats: TargetStats, **kwargs: object) -> nn.Module:
+    """Instantiate a model by class name (``"TCNRegressor"`` or ``"MLPRegressor"``)."""
+    return MODEL_CLASSES[name](stats=stats, **kwargs)
 
 
 def count_parameters(model: nn.Module) -> int:

@@ -52,3 +52,7 @@ def default_data_source() -> Path | list[Path]:
         return folder
     archives = sorted(PROJECT_ROOT.glob(f"{BUILDING_SIMULATION}*.zip"))
     return archives or folder
+
+
+#: Folder where trained models and their checkpoints are written.
+MODELS_DIR: Final[Path] = PROJECT_ROOT / "models"

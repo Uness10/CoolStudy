@@ -30,7 +30,67 @@ src/coenergy/        Python package imported by the notebook
   config.py          constants, labels, data location
   data.py            typed loading of the simulations
   eda.py             exploratory statistics and figures
+  models.py          PyTorch models (TCN, MLP) with per-family physical heads
+  training.py        split, loss, GPU training loop, checkpoints and resume
+  experiments.py     named training recipes shared by the notebook and the CLI
+  metrics.py         metrics per indicator and per family
+  cli.py             `coenergy-train` command
 util_assessement.py  loader provided with the assessment (unchanged)
 notebooks/           executable report
+models/              trained models, one folder per recipe (created by training)
 tests/               unit tests
 ```
+
+## Training on a GPU (Windows, NVIDIA)
+
+The `uv.lock` pins the standard PyPI wheel of PyTorch, which is CPU-only on Windows.
+Swap in the CUDA build once, then run every command with `--no-sync` so that uv does
+not put the CPU wheel back.
+
+```powershell
+uv sync
+uv pip install torch --index-url https://download.pytorch.org/whl/cu132 --reinstall-package torch
+uv run --no-sync python -c "import torch; print(torch.cuda.is_available(), torch.cuda.get_device_name(0))"
+```
+
+The last line must print `True` and the name of your GPU. If it prints `False`, update
+the NVIDIA driver. PyTorch 2.15 is built for CUDA 13 and no longer supports
+GTX 10xx (Pascal) or older cards: on such a card install the previous release instead
+with `uv pip install "torch==2.14.*" --index-url https://download.pytorch.org/whl/cu126 --reinstall-package torch`.
+
+Then either train from the notebook:
+
+```powershell
+uv run --no-sync jupyter lab        # run notebooks/assessment.ipynb top to bottom
+```
+
+or from a terminal, which is safer for a long run (the notebook then just reloads the
+result):
+
+```powershell
+uv run --no-sync coenergy-train mlp   # baseline, a few minutes
+uv run --no-sync coenergy-train tcn   # main model, about 1 h on a recent GPU
+```
+
+What to expect:
+
+* Each model is written to `models/<recipe>/model.pt` (weights of the best validation
+  epoch), with `test_metrics.csv` when trained from the terminal.
+* The full training state is saved after every epoch in `models/<recipe>/last_state.pt`.
+  If the run stops (closed window, reboot, `Ctrl+C`), run the same command or cell
+  again: it resumes after the last finished epoch.
+* Re-running the notebook reloads `model.pt` instead of training again. Set
+  `RETRAIN = True` in the notebook, or pass `--retrain`, to start from scratch.
+* The training data (about 2 GB) is copied to GPU memory when at least twice that is
+  free, otherwise it is streamed from RAM. Mixed precision is on by default.
+* If the GPU runs out of memory, lower the batch size: `--batch-size 512` (or
+  `run_experiment("tcn", ..., batch_size=512)` in the notebook). Useful options:
+  `--epochs`, `--lr`, `--max-minutes`, `--max-batches` (quick test on fewer data),
+  `--device cpu`, `--no-amp`.
+* Train and evaluate on the same data: the notebook loads all available batches
+  (`MAX_BATCHES = None`), and so does the command by default, so both use the same
+  80 / 10 / 10 split.
+
+Quick check on CPU, without the GPU: `uv run pytest` trains tiny models on synthetic
+data, and `uv run coenergy-train tcn-small --max-batches 1 --device cpu` runs the
+whole pipeline on one batch.
