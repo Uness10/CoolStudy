@@ -12,14 +12,14 @@ import io
 import re
 import zipfile
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
 import torch
 
-from coenergy.config import CDT_LABELS
+from coenergy.config import CDT_LABELS, TIME_STEP_MINUTES
 from util_assessement import ToSaveSimul, combine_batches, load_single_batch
 
 #: A place batches can be read from: a folder of ``batch_*.pt`` files, a zip
@@ -94,6 +94,21 @@ class ThermalDataset:
             hb_labels=self.hb_labels,
             solicitation=self.solicitation[index],
             solicitation_names=self.solicitation_names,
+        )
+
+    def truncate(self, hours: float, dt_hours: float = TIME_STEP_MINUTES / 60) -> ThermalDataset:
+        """Keep only the first ``hours`` of every series (a shorter measurement).
+
+        Indicators and solicitation parameters are unchanged; the series are views,
+        so no memory is copied.
+        """
+        n_steps = int(round(hours / dt_hours))
+        if not 0 < n_steps <= self.n_timesteps:
+            raise ValueError(f"hours must be in (0, {self.n_timesteps * dt_hours:g}]")
+        return replace(
+            self,
+            temperature=self.temperature[:, :n_steps],
+            excitation=self.excitation[:, :n_steps],
         )
 
     def sample(self, n: int, seed: int = 0) -> ThermalDataset:

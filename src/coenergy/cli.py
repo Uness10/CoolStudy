@@ -13,7 +13,7 @@ from pathlib import Path
 
 from coenergy.config import MODELS_DIR, default_data_source
 from coenergy.data import load_dataset
-from coenergy.experiments import RECIPES, run_experiment, standard_split
+from coenergy.experiments import RECIPES, duration_run_name, run_experiment, standard_split
 from coenergy.metrics import constraint_violations, per_family_metrics, per_indicator_metrics
 from coenergy.models import count_parameters
 from coenergy.training import default_device, describe_device, predict
@@ -32,18 +32,32 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("--device", default=None, help="cuda, cuda:1, cpu (default: GPU if any)")
     p.add_argument("--no-amp", action="store_true", help="disable mixed precision")
     p.add_argument("--retrain", action="store_true", help="ignore saved checkpoints")
+    p.add_argument(
+        "--hours",
+        type=float,
+        default=None,
+        help="train and test on the first H hours of each series only (duration study); "
+        "the model goes to models/<recipe>-<H>h/",
+    )
     return p
 
 
 def main(argv: list[str] | None = None) -> None:
     """Parse arguments, train, evaluate on the test set."""
-    args = _parser().parse_args(argv)
+    parser = _parser()
+    args = parser.parse_args(argv)
+    if args.hours is not None and RECIPES[args.recipe].model_name != "TCNRegressor":
+        parser.error("--hours needs a TCN recipe: the MLP expects 8-hour series")
     print(describe_device(args.device), flush=True)
     t0 = time.time()
     source = args.data if args.data is not None else default_data_source()
     ds = load_dataset(source, max_batches=args.max_batches)
     print(f"{len(ds):,} simulations loaded in {time.time() - t0:.0f} s", flush=True)
     split, stats = standard_split(ds)
+    run_name = duration_run_name(args.recipe, args.hours)
+    if run_name != args.recipe:
+        ds = ds.truncate(args.hours)
+        print(f"Series cut to the first {args.hours:g} h ({ds.n_timesteps} steps)", flush=True)
     model, history = run_experiment(
         args.recipe,
         ds,
@@ -51,6 +65,7 @@ def main(argv: list[str] | None = None) -> None:
         stats,
         models_dir=args.models_dir,
         retrain=args.retrain,
+        run_name=run_name,
         epochs=args.epochs,
         batch_size=args.batch_size,
         lr=args.lr,
@@ -63,7 +78,7 @@ def main(argv: list[str] | None = None) -> None:
     per_indicator = per_indicator_metrics(
         ds.indicators[split.test], pred.indicators, ds.indicator_labels
     )
-    run_dir = args.models_dir / args.recipe
+    run_dir = args.models_dir / run_name
     per_indicator.to_csv(run_dir / "test_metrics.csv")
     print("\nTest metrics per indicator\n", per_indicator.round(3).to_string(), sep="")
     families = per_family_metrics(per_indicator).round(3).to_string()

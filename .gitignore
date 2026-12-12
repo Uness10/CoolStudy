@@ -1,7 +1,37 @@
+# --- Python / tooling ---
 .venv/
+venv/
 __pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
 .pytest_cache/
 .ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
 .ipynb_checkpoints/
+
+# --- Data (RTE RT2012 zips and extracted files, downloaded at run time) ---
 data/
+RT2012*.zip
 *.zip
+
+# --- Model artifacts ---
+# Full training checkpoints (weights + optimizer state, ~7-16 MB each)
+models/**/last_state.pt
+*.ckpt
+*.pth
+# Kept on purpose: models/*/model.pt (final weights, ~2-4 MB),
+# models/*/test_metrics.csv and models/identifiabilite/tcn_test.csv.gz (~9 MB).
+
+# --- Editor / IDE tooling ---
+.vscode/
+.idea/
+.github/modernize/
+
+# --- OS junk ---
+.DS_Store
+Thumbs.db
+desktop.ini

@@ -34,6 +34,7 @@ src/coenergy/        Python package imported by the notebook
   training.py        split, loss, GPU training loop, checkpoints and resume
   experiments.py     named training recipes shared by the notebook and the CLI
   metrics.py         metrics per indicator and per family
+  identifiability.py errors and uncertainty against the solicitation protocol
   cli.py             `coenergy-train` command
 util_assessement.py  loader provided with the assessment (unchanged)
 notebooks/           executable report
@@ -94,3 +95,24 @@ What to expect:
 Quick check on CPU, without the GPU: `uv run pytest` trains tiny models on synthetic
 data, and `uv run coenergy-train tcn-small --max-batches 1 --device cpu` runs the
 whole pipeline on one batch.
+
+## Identifiability study (notebook section 5)
+
+Section 5 reuses the trained `tcn` model: it only predicts the test set, so it runs in a
+few minutes. It also writes `models/identifiabilite/tcn_test.csv.gz` (test predictions,
+predicted uncertainties and protocol descriptors), which is enough to redo the analysis
+without the dataset or a GPU.
+
+The test-duration study (section 5.5) needs three more models, trained on the first
+2, 4 and 6 hours of each series. Train them from a terminal on the GPU, then re-run the
+notebook:
+
+```powershell
+uv run --no-sync coenergy-train tcn --hours 2
+uv run --no-sync coenergy-train tcn --hours 4
+uv run --no-sync coenergy-train tcn --hours 6
+```
+
+They land in `models/tcn-2h/`, `models/tcn-4h/` and `models/tcn-6h/`, and resume after an
+interruption like any other run. Add `--epochs 15` for a quicker, slightly less accurate
+run. Section 5.5 uses whichever of these models exist.

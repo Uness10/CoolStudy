@@ -71,9 +71,10 @@ def run_experiment(
     stats: TargetStats,
     models_dir: str | Path = MODELS_DIR,
     retrain: bool = False,
+    run_name: str | None = None,
     **overrides: Any,
 ) -> tuple[nn.Module, pd.DataFrame]:
-    """Train (or reload) the model of recipe ``name`` in ``<models_dir>/<name>/``.
+    """Train (or reload) the model of recipe ``name`` in ``<models_dir>/<run_name>/``.
 
     Args:
         name: Key of :data:`RECIPES`.
@@ -82,6 +83,8 @@ def run_experiment(
         stats: Training-set statistics.
         models_dir: Parent folder of the run folders.
         retrain: Discard saved checkpoints and train from scratch.
+        run_name: Folder name of the run (default: ``name``). Used to keep variants
+            of a recipe apart, such as ``tcn-4h`` trained on 4-hour series.
         **overrides: :class:`~coenergy.training.TrainConfig` fields to change
             (``epochs``, ``batch_size``, ``device``...). ``None`` values are ignored.
     """
@@ -93,6 +96,38 @@ def run_experiment(
         split,
         stats,
         recipe.config(**overrides),
-        Path(models_dir) / name,
+        Path(models_dir) / (run_name or name),
         retrain=retrain,
     )
+
+
+def duration_run_name(recipe: str, hours: float | None) -> str:
+    """Run folder of ``recipe`` trained on the first ``hours`` of each test.
+
+    ``None`` (or the full 8 h) is the recipe's own folder.
+    """
+    if hours is None or hours >= 8:
+        return recipe
+    return f"{recipe}-{hours:g}h"
+
+
+def find_duration_runs(
+    recipe: str = "tcn", models_dir: str | Path = MODELS_DIR
+) -> dict[float, Path]:
+    """Trained models of the test-duration study, by duration in hours.
+
+    Looks for ``<models_dir>/<recipe>-<h>h/model.pt`` and ``<models_dir>/<recipe>/model.pt``
+    (the full 8-hour model).
+    """
+    models_dir = Path(models_dir)
+    runs: dict[float, Path] = {}
+    full = models_dir / recipe / "model.pt"
+    if full.exists():
+        runs[8.0] = full
+    for path in models_dir.glob(f"{recipe}-*h/model.pt"):
+        tag = path.parent.name[len(recipe) + 1 : -1]
+        try:
+            runs[float(tag)] = path
+        except ValueError:
+            continue
+    return dict(sorted(runs.items()))
