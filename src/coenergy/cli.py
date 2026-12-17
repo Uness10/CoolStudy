@@ -15,7 +15,7 @@ from coenergy.config import MODELS_DIR, default_data_source
 from coenergy.data import load_dataset
 from coenergy.experiments import RECIPES, duration_run_name, run_experiment, standard_split
 from coenergy.metrics import constraint_violations, per_family_metrics, per_indicator_metrics
-from coenergy.models import count_parameters
+from coenergy.models import ANY_LENGTH_MODELS, count_parameters
 from coenergy.training import default_device, describe_device, predict
 
 
@@ -46,8 +46,9 @@ def main(argv: list[str] | None = None) -> None:
     """Parse arguments, train, evaluate on the test set."""
     parser = _parser()
     args = parser.parse_args(argv)
-    if args.hours is not None and RECIPES[args.recipe].model_name != "TCNRegressor":
-        parser.error("--hours needs a TCN recipe: the MLP expects 8-hour series")
+    recipe = RECIPES[args.recipe]
+    if args.hours is not None and recipe.model_name not in ANY_LENGTH_MODELS:
+        parser.error("--hours needs a TCN or CNN-GRU recipe: the MLP expects 8-hour series")
     print(describe_device(args.device), flush=True)
     t0 = time.time()
     source = args.data if args.data is not None else default_data_source()
@@ -74,7 +75,11 @@ def main(argv: list[str] | None = None) -> None:
         amp=False if args.no_amp else None,
     )
     print(f"{count_parameters(model):,} parameters, {len(history)} epochs", flush=True)
-    pred = predict(model.to(args.device or default_device()), ds, split.test)
+    # A model trained with sensor noise is tested on noisy measurements too.
+    noise = recipe.config().noise
+    if noise is not None:
+        print(f"Test inputs with sensor noise: {noise}", flush=True)
+    pred = predict(model.to(args.device or default_device()), ds, split.test, noise=noise)
     per_indicator = per_indicator_metrics(
         ds.indicators[split.test], pred.indicators, ds.indicator_labels
     )

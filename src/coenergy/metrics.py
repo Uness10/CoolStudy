@@ -11,7 +11,12 @@ from coenergy.models import FAMILIES
 def per_indicator_metrics(
     y_true: torch.Tensor, y_pred: torch.Tensor, labels: tuple[str, ...]
 ) -> pd.DataFrame:
-    """MAE, RMSE, MAPE, median APE, R2 and bias for each indicator column.
+    """MAE, RMSE, 95th percentile of the absolute error, MAPE, median APE, R2 and bias.
+
+    RMSE and the 95th percentile of the absolute error (``|e| p95``, in physical
+    units) are the two metrics of Nassif et al. (coEnergy preprint, SSRN 6928008):
+    RMSE drives the choice of the excitation (section 2.1.2) and ``|e| p95`` is the
+    tolerance guaranteed for 95 % of the simulated scenarios (section 2.2.2).
 
     Args:
         y_true: ``(N, K)`` true indicators.
@@ -27,6 +32,7 @@ def per_indicator_metrics(
         {
             "MAE": err.abs().mean(dim=0).numpy(),
             "RMSE": err.pow(2).mean(dim=0).sqrt().numpy(),
+            "|e| p95": err.abs().quantile(0.95, dim=0).numpy(),
             "MAPE (%)": 100 * ape.mean(dim=0).numpy(),
             "APE médiane (%)": 100 * ape.median(dim=0).values.numpy(),
             "APE p90 (%)": 100 * ape.quantile(0.9, dim=0).numpy(),

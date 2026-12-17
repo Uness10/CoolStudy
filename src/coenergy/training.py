@@ -9,7 +9,10 @@ The loop is written for one CUDA GPU but also runs on CPU (slowly, for tests):
   otherwise) speeds up the convolutions, while the physical heads and the loss
   stay in float32;
 * the full training state is saved after every epoch, so an interrupted run
-  (closed notebook, reboot, ``Ctrl+C``) resumes where it stopped.
+  (closed notebook, reboot, ``Ctrl+C``) resumes where it stopped;
+* optional sensor noise (:class:`SensorNoise`) is added to ``T_int`` and ``U`` on the
+  fly, a fresh draw at every step, as in Nassif et al. (coEnergy preprint, SSRN
+  6928008, section 2.1.2): the model then learns features that survive real sensors.
 """
 
 from __future__ import annotations
@@ -72,6 +75,56 @@ def split_indices(n: int, fractions: tuple[float, float] = (0.8, 0.1), seed: int
     return Split(perm[:n_train], perm[n_train : n_train + n_val], perm[n_train + n_val :])
 
 
+@dataclass(frozen=True)
+class SensorNoise:
+    """Additive Gaussian sensor noise applied to the inputs ``(T_int, U)``.
+
+    The simulations are exact (only rounded to 0.1). Real sensors are not: the
+    temperature probes used by coEnergy on site are given at +/-0.25 degC typical
+    accuracy (Nassif et al., section 3.3.1), and the power meter has its own error.
+    Training on noisy inputs keeps the model from relying on details that a real
+    measurement would blur, and evaluating on noisy inputs tells whether the
+    protocol conclusions (for instance on the heating power) still hold.
+
+    Attributes:
+        temperature_std: Standard deviation of the white noise on ``T_int`` (degC),
+            drawn independently at every time step.
+        temperature_offset_std: Standard deviation of a constant offset per series
+            (degC): the calibration error of the probe. 0 by default, since every
+            simulation starts from the same known temperature.
+        power_rel_std: Relative standard deviation of the white noise on ``U``
+            (only where the heating is on).
+    """
+
+    temperature_std: float = 0.1
+    temperature_offset_std: float = 0.0
+    power_rel_std: float = 0.01
+
+    def apply(
+        self,
+        temperature: torch.Tensor,
+        excitation: torch.Tensor,
+        generator: torch.Generator | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Return noisy copies of ``(T_int, U)`` (``(B, T)`` tensors, same device)."""
+
+        def randn(*shape: int) -> torch.Tensor:
+            return torch.randn(
+                *shape, generator=generator, device=temperature.device, dtype=temperature.dtype
+            )
+
+        t = temperature + self.temperature_std * randn(*temperature.shape)
+        if self.temperature_offset_std:
+            t = t + self.temperature_offset_std * randn(temperature.shape[0], 1)
+        u = excitation * (1 + self.power_rel_std * randn(*excitation.shape))
+        return t, u.clamp_min(0)
+
+
+def _noise_generator(device: torch.device, seed: int) -> torch.Generator:
+    """Seeded generator on ``device``, so evaluation noise is the same at every call."""
+    return torch.Generator(device=device).manual_seed(seed)
+
+
 def family_loss(
     pred: Prediction, target: torch.Tensor, weights: dict[str, float] | None = None
 ) -> tuple[torch.Tensor, dict[str, float]]:
@@ -117,6 +170,9 @@ class TrainConfig:
         seed: Seed of the weight initialisation and batch order.
         log_every: Print the running loss every ``log_every`` steps (0: never).
         eval_batch_size: Simulations per step during validation and prediction.
+        noise: Sensor noise added to the inputs during training (fresh draw at
+            every step) and validation (the same draw at every epoch), or
+            ``None`` for the exact simulated series.
     """
 
     epochs: int = 20
@@ -132,6 +188,7 @@ class TrainConfig:
     seed: int = 0
     log_every: int = 200
     eval_batch_size: int = 8192
+    noise: SensorNoise | None = None
 
 
 class _BatchSource:
@@ -186,7 +243,10 @@ def _evaluate(
     use_amp, amp_dtype = _amp_settings(config)
     total = torch.zeros((), device=source.device)
     parts_sum = {f: torch.zeros((), device=source.device) for f in FAMILIES}
+    gen = _noise_generator(source.device, config.seed + 1) if config.noise else None
     for t, u, y in source.batches(idx, config.eval_batch_size):
+        if config.noise is not None:
+            t, u = config.noise.apply(t, u, gen)
         with torch.autocast(source.device.type, dtype=amp_dtype, enabled=use_amp):
             pred = model(t, u)
         loss, parts = family_loss(pred, y, config.family_weights)
@@ -296,6 +356,8 @@ def train(
         family_running = {f: torch.zeros((), device=device) for f in FAMILIES}
         n_seen = 0
         for step, (t, u, y) in enumerate(source.batches(perm, config.batch_size)):
+            if config.noise is not None:
+                t, u = config.noise.apply(t, u)
             with torch.autocast(device.type, dtype=amp_dtype, enabled=use_amp):
                 pred = model(t, u)
             loss, parts = family_loss(pred, y, config.family_weights)
@@ -376,18 +438,35 @@ def train(
 
 @torch.no_grad()
 def predict(
-    model: nn.Module, ds: ThermalDataset, idx: torch.Tensor, batch_size: int = 8192
+    model: nn.Module,
+    ds: ThermalDataset,
+    idx: torch.Tensor,
+    batch_size: int = 8192,
+    noise: SensorNoise | None = None,
+    seed: int = 0,
 ) -> Prediction:
     """Predict the indicators of the simulations ``idx`` (returned on CPU, physical units).
 
     Runs in float32 on the device the model sits on.
+
+    Args:
+        model: Trained model.
+        ds: All simulations.
+        idx: Simulations to predict.
+        batch_size: Simulations per step.
+        noise: Sensor noise added to the inputs before prediction (``None``: none).
+        seed: Seed of the noise, so that two models can be compared on the same
+            noisy measurements.
     """
     model.eval()
     device = next(iter(model.parameters()), None)
     device = device.device if device is not None else torch.device("cpu")
     source = _BatchSource(ds, str(device), preload="no")
     preds, log_vars = [], []
+    gen = _noise_generator(device, seed) if noise is not None else None
     for t, u, _ in source.batches(idx, batch_size):
+        if noise is not None:
+            t, u = noise.apply(t, u, gen)
         out = model(t, u)
         preds.append(out.indicators.float().cpu())
         if out.log_var is not None:
@@ -453,7 +532,7 @@ def fit_or_load(
       interruption, then save ``model.pt`` (weights of the best epoch).
 
     Args:
-        model_name: ``"TCNRegressor"`` or ``"MLPRegressor"``.
+        model_name: A key of :data:`coenergy.models.MODEL_CLASSES`.
         model_kwargs: Constructor arguments, stored in the checkpoint.
         ds: All simulations.
         split: Train / validation / test indices.

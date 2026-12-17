@@ -135,3 +135,35 @@ def test_truncate_and_duration_run(batch_folder: Path, tmp_path: Path) -> None:
     assert list(find_duration_runs("tcn-small", tmp_path)) == [4.0]
     with pytest.raises(SystemExit):
         main(["mlp-small", "--data", str(batch_folder), "--hours", "4"])
+
+
+def test_rmse_p95_cells_and_fit() -> None:
+    errors, protocol = _fake()
+    cells = idf.rmse_p95_cells(errors, protocol, n_bins=3, min_count=50)
+    assert set(cells["indicateur"]) == set(LABELS)
+    assert (cells["|e| p95"] >= cells["RMSE"]).all()
+    fit = idf.fit_rmse_p95(cells)
+    assert fit.loc["HLC", "r de Pearson"] > 0.9
+    idf.plot_rmse_p95(cells, ["HLC", "tau_b"])
+
+
+def test_surrogate_finds_the_best_protocol() -> None:
+    # HLC error shrinks with power, CDT error with short steps (see _fake).
+    errors, protocol = _fake(n=6000)
+    sur = idf.ProtocolSurrogate.fit(errors, protocol, k=150)
+    assert "famille HLC" in sur.targets and "HLC" in sur.targets
+    theta_hlc = sur.minimise("famille HLC", n_grid=9)
+    theta_cdt = sur.minimise("famille CDT", n_grid=9)
+    assert theta_hlc[0] > 7.0  # high power
+    assert theta_cdt[1] < 0.5  # short steps
+    rmse = sur.rmse(np.vstack([theta_hlc, theta_cdt]))
+    assert rmse.shape == (2, len(sur.targets))
+    idf.plot_surrogate_profiles(sur, theta_hlc)
+
+
+def test_optimal_protocols_scores_on_held_out_half() -> None:
+    errors, protocol = _fake(n=6000)
+    table, trade = idf.optimal_protocols(errors, protocol, k=150)
+    assert list(table.index) == ["HLC", *idf.FAMILY_TARGETS]
+    assert (table["gain (%)"] > 0).all()
+    assert "protocole aléatoire" in trade.index

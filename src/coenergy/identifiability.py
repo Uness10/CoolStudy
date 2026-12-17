@@ -11,6 +11,15 @@ turns the test-set predictions into tables and figures that answer three questio
    (:func:`protocol_cells`, :func:`pareto_front`, :func:`plot_tradeoff`)?
 3. Does the model know when it is unsure (:func:`calibration_table`,
    :func:`plot_reliability`)?
+4. Which protocol is optimal for each family? This follows the optimal-excitation
+   step of Nassif et al. (coEnergy preprint, SSRN 6928008, section 2.1.2): a
+   k-nearest-neighbour surrogate of the RMSE over the protocol parameters
+   (:class:`ProtocolSurrogate`), minimised for each family (:func:`optimal_protocols`).
+   The surrogate is fitted on one half of the test set and the optimum is scored on
+   the other half, so the reported gain is not inflated by the search.
+5. Is minimising the RMSE enough to bound the worst errors? The preprint finds the
+   RMSE and the 95th percentile of the absolute error linearly related (Fig. 13);
+   :func:`rmse_p95_cells` and :func:`fit_rmse_p95` check this here.
 
 Everything takes plain tensors or data frames, so the analysis can run on
 predictions saved on another machine (:func:`save_test_results`).
@@ -27,7 +36,8 @@ import numpy as np
 import pandas as pd
 import torch
 from matplotlib.figure import Figure
-from scipy import stats
+from scipy import optimize, stats
+from scipy.spatial import cKDTree
 
 from coenergy.config import TIME_STEP_MINUTES
 from coenergy.models import FAMILIES, Prediction
@@ -403,6 +413,224 @@ def pareto_front(
     return ordered.loc[keep]
 
 
+def rmse_p95_cells(
+    errors: TestErrors,
+    protocol: pd.DataFrame,
+    columns: Sequence[str] | None = None,
+    n_bins: int = 4,
+    min_count: int = 200,
+) -> pd.DataFrame:
+    """RMSE and 95th percentile of the absolute error per protocol cell and indicator.
+
+    Same cells as :func:`protocol_cells`. Errors are in physical units (W/K, h).
+
+    Returns:
+        Long table, one row per (cell, indicator): ``indicateur``, ``famille``,
+        ``RMSE``, ``|e| p95`` and ``n``.
+    """
+    columns = list(columns or PROTOCOL_PARAMS.values())
+    bins = [_bins(protocol[c], n_bins, quantiles=False) for c in columns]
+    err = errors.y_pred - errors.y_true
+    rows = []
+    for _, idx in protocol.groupby(bins, observed=True).groups.items():
+        if len(idx) < min_count:
+            continue
+        e = err.loc[idx]
+        for i, label in enumerate(errors.labels):
+            rows.append(
+                {
+                    "indicateur": label,
+                    "famille": _FAMILY_OF[i],
+                    "RMSE": float(np.sqrt((e[label] ** 2).mean())),
+                    "|e| p95": float(e[label].abs().quantile(0.95)),
+                    "n": len(idx),
+                }
+            )
+    return pd.DataFrame(rows)
+
+
+def fit_rmse_p95(cells: pd.DataFrame) -> pd.DataFrame:
+    """Linear fit ``|e| p95 = a * RMSE + b`` across cells, per indicator.
+
+    A tight line (Pearson r close to 1) means that lowering the RMSE lowers the
+    worst errors in proportion, which justifies the RMSE as the objective of the
+    protocol choice (Nassif et al., Fig. 13). For Gaussian errors ``a`` is about 1.96.
+    """
+    rows = {}
+    for label, g in cells.groupby("indicateur", sort=False):
+        fit = stats.linregress(g["RMSE"], g["|e| p95"])
+        rows[label] = {
+            "pente a": fit.slope,
+            "ordonnée b": fit.intercept,
+            "r de Pearson": fit.rvalue,
+            "cases": len(g),
+        }
+    return pd.DataFrame(rows).T
+
+
+# --------------------------------------------------------------- optimal protocol
+
+#: Targets of the surrogate: one per indicator (RMSE in physical units) and one per
+#: family (RMS of the relative error, in %, pooled over the family's indicators).
+FAMILY_TARGETS: tuple[str, ...] = tuple(f"famille {f}" for f in FAMILIES)
+
+
+def _squared_errors(errors: TestErrors) -> pd.DataFrame:
+    """Per-simulation squared errors: physical per indicator, relative (%^2) per family."""
+    sq = (errors.y_pred - errors.y_true) ** 2
+    log_sq = (100 * errors.log_error) ** 2
+    for f, idx in FAMILIES.items():
+        sq[f"famille {f}"] = log_sq.iloc[:, list(idx)].mean(axis=1)
+    return sq
+
+
+@dataclass
+class ProtocolSurrogate:
+    """k-nearest-neighbour surrogate of the RMSE over the protocol parameters.
+
+    For a candidate protocol ``theta`` it finds the ``k`` test simulations whose
+    protocol is closest (parameters scaled to [0, 1] over their observed range) and
+    returns the root mean squared error over them, as in Nassif et al. (section
+    2.1.2, equation for RMSE(theta)). Because the protocol is drawn independently
+    of the building, every neighbourhood holds the same population of buildings,
+    so the surrogate measures the effect of the protocol alone.
+
+    Build it with :meth:`fit`.
+
+    Attributes:
+        params: Protocol parameters, in order (columns of ``theta``).
+        low: Lower bound of each parameter (observed minimum).
+        high: Upper bound of each parameter (observed maximum).
+        k: Number of neighbours.
+        squared: Per-simulation squared errors, one column per target.
+        tree: KD-tree of the scaled protocols.
+    """
+
+    params: list[str]
+    low: np.ndarray
+    high: np.ndarray
+    k: int
+    squared: pd.DataFrame
+    tree: cKDTree
+
+    @classmethod
+    def fit(
+        cls,
+        errors: TestErrors,
+        protocol: pd.DataFrame,
+        params: Sequence[str] | None = None,
+        k: int = 500,
+    ) -> ProtocolSurrogate:
+        """Index the protocols of ``errors``.
+
+        Args:
+            errors: Test predictions.
+            protocol: Protocol descriptors (same rows).
+            params: Parameters spanning the search space (default: the three varied
+                in the dataset).
+            k: Neighbours per estimate. With ``k = 500`` the relative standard error
+                of an RMSE is about ``1 / sqrt(2k)``, i.e. 3 %.
+        """
+        params = list(params or PROTOCOL_PARAMS.values())
+        x = protocol[params].to_numpy(dtype=float)
+        low, high = x.min(axis=0), x.max(axis=0)
+        scaled = (x - low) / np.where(high > low, high - low, 1.0)
+        squared = _squared_errors(errors).reset_index(drop=True)
+        return cls(params, low, high, min(k, len(x)), squared, cKDTree(scaled))
+
+    @property
+    def targets(self) -> list[str]:
+        """Names of the quantities whose RMSE the surrogate predicts."""
+        return list(self.squared.columns)
+
+    def rmse(self, theta: np.ndarray | Sequence[float]) -> pd.DataFrame:
+        """Surrogate RMSE of every target at the protocols ``theta`` (``(M, P)`` or ``(P,)``)."""
+        theta = np.atleast_2d(np.asarray(theta, dtype=float))
+        scaled = (theta - self.low) / np.where(self.high > self.low, self.high - self.low, 1.0)
+        _, idx = self.tree.query(scaled, k=self.k)
+        values = self.squared.to_numpy()[np.atleast_2d(idx)]  # (M, k, targets)
+        return pd.DataFrame(np.sqrt(values.mean(axis=1)), columns=self.targets)
+
+    def grid(self, n: int = 21) -> np.ndarray:
+        """Regular grid of ``n`` points per parameter over the search box, ``(n**P, P)``."""
+        axes = [np.linspace(lo, hi, n) for lo, hi in zip(self.low, self.high, strict=True)]
+        return np.stack(np.meshgrid(*axes, indexing="ij"), axis=-1).reshape(-1, len(axes))
+
+    def minimise(self, target: str, n_grid: int = 21) -> np.ndarray:
+        """Protocol that minimises the surrogate RMSE of ``target``.
+
+        The preprint uses Bayesian optimisation over many excitation parameters.
+        With three parameters a dense grid already covers the space; a bounded
+        Nelder-Mead search started from the best grid point then refines it.
+        """
+        grid = self.grid(n_grid)
+        values = self.rmse(grid)[target].to_numpy()
+        start = grid[int(np.argmin(values))]
+        bounds = list(zip(self.low, self.high, strict=True))
+        res = optimize.minimize(
+            lambda th: float(self.rmse(th)[target].iloc[0]),
+            start,
+            method="Nelder-Mead",
+            bounds=bounds,
+            options={"xatol": 1e-3, "fatol": 1e-6, "maxiter": 400},
+        )
+        best = res.x if res.fun <= values.min() else start
+        return np.clip(best, self.low, self.high)
+
+
+def optimal_protocols(
+    errors: TestErrors,
+    protocol: pd.DataFrame,
+    targets: Sequence[str] = ("HLC", *FAMILY_TARGETS),
+    params: Sequence[str] | None = None,
+    k: int = 500,
+    seed: int = 0,
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Optimal protocol per target, with an honest estimate of its gain.
+
+    The test set is split in two random halves: the surrogate of half A chooses
+    the protocol ``theta*`` of each target, and the surrogate of half B (other
+    buildings, other protocols) scores it. Choosing and scoring on the same data
+    would flatter the optimum, since the minimum of a noisy curve is biased low.
+
+    Args:
+        errors: Test predictions.
+        protocol: Protocol descriptors (same rows).
+        targets: Targets to optimise (see :attr:`ProtocolSurrogate.targets`).
+        params: Protocol parameters to search over.
+        k: Neighbours of the surrogate.
+        seed: Seed of the split into halves.
+
+    Returns:
+        * one row per target: ``theta*``, the RMSE at ``theta*`` on half B, the RMSE
+          of the whole half B (a protocol drawn at random, as in the dataset) and
+          the relative gain;
+        * the trade-off matrix: RMSE on half B of every family target (columns) at
+          the optimum of every target (rows).
+    """
+    # A seed sequence of its own, so the halves never repeat another draw seeded
+    # with the same integer (such as the one that generated the protocols).
+    rng = np.random.default_rng([seed, 0x5EED])
+    in_a = rng.random(len(protocol)) < 0.5
+    sur_a = ProtocolSurrogate.fit(errors.subset(in_a), protocol[in_a], params, k)
+    sur_b = ProtocolSurrogate.fit(errors.subset(~in_a), protocol[~in_a], params, k)
+    random_b = np.sqrt(sur_b.squared.mean())
+    rows, trade = {}, {}
+    for target in targets:
+        theta = sur_a.minimise(target)
+        at_b = sur_b.rmse(theta).iloc[0]
+        rows[target] = {
+            **dict(zip(sur_a.params, theta, strict=True)),
+            "RMSE theta* (B)": at_b[target],
+            "RMSE protocole aléatoire (B)": random_b[target],
+            "gain (%)": 100 * (1 - at_b[target] / random_b[target]),
+        }
+        trade[target] = at_b[list(FAMILY_TARGETS)]
+    trade_df = pd.DataFrame(trade).T.rename_axis("optimum de")
+    trade_df.loc["protocole aléatoire"] = random_b[list(FAMILY_TARGETS)]
+    return pd.DataFrame(rows).T, trade_df
+
+
 def calibration_table(errors: TestErrors) -> pd.DataFrame:
     """Quality of the predicted uncertainty, per indicator.
 
@@ -595,6 +823,58 @@ def plot_reliability(errors: TestErrors, n_bins: int = 10) -> Figure:
     ax.set_ylabel("erreur RMS observée (%)")
     ax.grid(alpha=0.3)
     ax.legend(fontsize=8)
+    fig.tight_layout()
+    return fig
+
+
+def plot_surrogate_profiles(
+    surrogate: ProtocolSurrogate,
+    theta: np.ndarray | Sequence[float],
+    targets: Sequence[str] = FAMILY_TARGETS,
+    n: int = 41,
+) -> Figure:
+    """Surrogate RMSE along each parameter, the others fixed at ``theta``.
+
+    The counterpart of the sensitivity plots of Nassif et al. (Fig. 6 and 7): a
+    flat profile means the parameter hardly matters around the optimum.
+    """
+    theta = np.asarray(theta, dtype=float)
+    n_params = len(surrogate.params)
+    fig, axes = plt.subplots(1, n_params, figsize=(4.2 * n_params, 3.2), squeeze=False)
+    for j, (ax, name) in enumerate(zip(axes[0], surrogate.params, strict=True)):
+        sweep = np.repeat(theta[None, :], n, axis=0)
+        sweep[:, j] = np.linspace(surrogate.low[j], surrogate.high[j], n)
+        values = surrogate.rmse(sweep)
+        for target in targets:
+            family = target.removeprefix("famille ")
+            ax.plot(
+                sweep[:, j], values[target], lw=2, color=FAMILY_COLORS.get(family), label=target
+            )
+        ax.axvline(theta[j], color="0.5", lw=1, ls="--")
+        ax.set_xlabel(PROTOCOL_LABELS.get(name, name))
+        ax.set_ylabel("RMSE relative (%)" if all(t in FAMILY_TARGETS for t in targets) else "RMSE")
+        ax.grid(alpha=0.3)
+    axes[0, 0].legend(fontsize=8)
+    fig.tight_layout()
+    return fig
+
+
+def plot_rmse_p95(cells: pd.DataFrame, indicators: Sequence[str] | None = None) -> Figure:
+    """95th percentile of the absolute error against the RMSE, one point per protocol cell."""
+    labels = list(indicators or cells["indicateur"].unique())
+    fig, axes = plt.subplots(1, len(labels), figsize=(3.4 * len(labels), 3.2), squeeze=False)
+    fits = fit_rmse_p95(cells)
+    for ax, label in zip(axes[0], labels, strict=True):
+        g = cells[cells["indicateur"] == label]
+        color = FAMILY_COLORS[g["famille"].iloc[0]]
+        ax.scatter(g["RMSE"], g["|e| p95"], s=18, color=color, edgecolors="white", linewidths=1)
+        x = np.linspace(g["RMSE"].min(), g["RMSE"].max(), 2)
+        a, b, r = fits.loc[label, ["pente a", "ordonnée b", "r de Pearson"]]
+        ax.plot(x, a * x + b, color="0.3", lw=1)
+        ax.set_title(f"{label} (r = {r:.2f})")
+        ax.set_xlabel("RMSE")
+        ax.grid(alpha=0.3)
+    axes[0, 0].set_ylabel("|erreur| p95")
     fig.tight_layout()
     return fig
 

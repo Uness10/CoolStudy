@@ -235,6 +235,67 @@ class TCNRegressor(nn.Module):
         return self.heads(self.shared(pooled))
 
 
+class CNNGRURegressor(nn.Module):
+    """Hybrid CNN-GRU, the architecture of Nassif et al. (coEnergy preprint, section 2.1.2).
+
+    Convolutions extract local patterns (switches, slopes) and halve the
+    resolution; a GRU then reads the sequence step by step, carrying a state much
+    like the thermal state of the walls. The last hidden state and the mean of the
+    GRU outputs summarise the test, and :class:`FamilyHeads` produces the
+    indicators, with the same physical constraints as the TCN.
+
+    The GRU runs in float32 even under mixed precision (recurrent kernels are less
+    tolerant of bfloat16 than convolutions).
+
+    Args:
+        stats: Training-set statistics used to initialise the heads.
+        channels: Width of the convolutional layers.
+        n_conv: Number of convolution layers after the strided stem.
+        kernel_size: Convolution kernel size.
+        gru_hidden: Size of the GRU state.
+        gru_layers: Number of stacked GRU layers.
+        hidden: Width of the shared dense layer (each family head uses half of it).
+        with_uncertainty: Predict a log-variance per indicator.
+    """
+
+    def __init__(
+        self,
+        stats: TargetStats,
+        channels: int = 64,
+        n_conv: int = 2,
+        kernel_size: int = 5,
+        gru_hidden: int = 128,
+        gru_layers: int = 2,
+        hidden: int = 128,
+        with_uncertainty: bool = True,
+    ) -> None:
+        super().__init__()
+        self.inputs = InputEncoder()
+        layers: list[nn.Module] = [
+            nn.Conv1d(InputEncoder.n_channels, channels, kernel_size=4, stride=2, padding=1),
+            nn.BatchNorm1d(channels),
+            nn.GELU(),
+        ]
+        for _ in range(n_conv):
+            layers += [
+                nn.Conv1d(channels, channels, kernel_size, padding=kernel_size // 2),
+                nn.BatchNorm1d(channels),
+                nn.GELU(),
+            ]
+        self.conv = nn.Sequential(*layers)
+        self.gru = nn.GRU(channels, gru_hidden, num_layers=gru_layers, batch_first=True)
+        self.shared = nn.Sequential(nn.Linear(2 * gru_hidden, hidden), nn.GELU())
+        self.heads = FamilyHeads(hidden, stats, hidden // 2, with_uncertainty)
+
+    def forward(self, temperature: torch.Tensor, excitation: torch.Tensor) -> Prediction:
+        """Predict the indicators of a batch of simulations."""
+        x = self.conv(self.inputs(temperature, excitation)).transpose(1, 2)  # (B, T', C)
+        with torch.autocast(device_type=x.device.type, enabled=False):
+            out, h = self.gru(x.float())
+        features = torch.cat([h[-1], out.mean(dim=1)], dim=1)
+        return self.heads(self.shared(features))
+
+
 class MLPRegressor(nn.Module):
     """Dense network on the raw concatenated series (option A, used as a baseline)."""
 
@@ -276,12 +337,16 @@ class MeanBaseline(nn.Module):
 #: Models that :func:`build_model` and the checkpoints know by name.
 MODEL_CLASSES: dict[str, type[nn.Module]] = {
     "TCNRegressor": TCNRegressor,
+    "CNNGRURegressor": CNNGRURegressor,
     "MLPRegressor": MLPRegressor,
 }
 
+#: Models that read series of any length (usable on truncated tests).
+ANY_LENGTH_MODELS: frozenset[str] = frozenset({"TCNRegressor", "CNNGRURegressor"})
+
 
 def build_model(name: str, stats: TargetStats, **kwargs: object) -> nn.Module:
-    """Instantiate a model by class name (``"TCNRegressor"`` or ``"MLPRegressor"``)."""
+    """Instantiate a model by class name (a key of :data:`MODEL_CLASSES`)."""
     return MODEL_CLASSES[name](stats=stats, **kwargs)
 
 

@@ -18,7 +18,7 @@ from torch import nn
 from coenergy.config import MODELS_DIR
 from coenergy.data import ThermalDataset
 from coenergy.models import TargetStats
-from coenergy.training import Split, TrainConfig, fit_or_load, split_indices
+from coenergy.training import SensorNoise, Split, TrainConfig, fit_or_load, split_indices
 
 
 @dataclass(frozen=True)
@@ -35,17 +35,39 @@ class Recipe:
         return replace(cfg, **{k: v for k, v in overrides.items() if v is not None})
 
 
+_TCN_KWARGS: dict[str, Any] = {
+    "channels": 128,
+    "n_blocks": 6,
+    "kernel_size": 5,
+    "dropout": 0.0,
+    "hidden": 128,
+}
+_TCN_TRAIN: dict[str, Any] = {
+    "epochs": 30,
+    "batch_size": 1024,
+    "lr": 2e-3,
+    "patience": 6,
+    "max_minutes": 240,
+}
+
 #: Recipes by name. ``*-small`` versions are for quick checks on CPU.
+#:
+#: * ``tcn``: main model, trained on the exact simulated series.
+#: * ``tcn-noise``: same model trained with sensor noise on ``T_int`` and ``U``
+#:   (:class:`~coenergy.training.SensorNoise` defaults), as in the coEnergy preprint.
+#: * ``cnn-gru``: the preprint's CNN-GRU architecture, for comparison with the TCN.
 RECIPES: dict[str, Recipe] = {
     "mlp": Recipe(
         "MLPRegressor",
         {"hidden": 256},
         {"epochs": 15, "batch_size": 1024, "lr": 2e-3, "patience": 4},
     ),
-    "tcn": Recipe(
-        "TCNRegressor",
-        {"channels": 128, "n_blocks": 6, "kernel_size": 5, "dropout": 0.0, "hidden": 128},
-        {"epochs": 30, "batch_size": 1024, "lr": 2e-3, "patience": 6, "max_minutes": 240},
+    "tcn": Recipe("TCNRegressor", _TCN_KWARGS, _TCN_TRAIN),
+    "tcn-noise": Recipe("TCNRegressor", _TCN_KWARGS, {**_TCN_TRAIN, "noise": SensorNoise()}),
+    "cnn-gru": Recipe(
+        "CNNGRURegressor",
+        {"channels": 64, "n_conv": 2, "kernel_size": 5, "gru_hidden": 128, "gru_layers": 2},
+        {**_TCN_TRAIN, "lr": 1e-3},
     ),
     "mlp-small": Recipe(
         "MLPRegressor", {"hidden": 64}, {"epochs": 2, "batch_size": 256, "log_every": 0}
@@ -53,6 +75,16 @@ RECIPES: dict[str, Recipe] = {
     "tcn-small": Recipe(
         "TCNRegressor",
         {"channels": 16, "n_blocks": 3, "hidden": 32},
+        {"epochs": 2, "batch_size": 256, "log_every": 0},
+    ),
+    "tcn-noise-small": Recipe(
+        "TCNRegressor",
+        {"channels": 16, "n_blocks": 3, "hidden": 32},
+        {"epochs": 2, "batch_size": 256, "log_every": 0, "noise": SensorNoise()},
+    ),
+    "cnn-gru-small": Recipe(
+        "CNNGRURegressor",
+        {"channels": 16, "n_conv": 1, "gru_hidden": 16, "gru_layers": 1, "hidden": 32},
         {"epochs": 2, "batch_size": 256, "log_every": 0},
     ),
 }

@@ -119,3 +119,58 @@ def test_cli_small_run(batch_folder: Path, tmp_path: Path) -> None:
         ["mlp-small", "--data", str(batch_folder), "--models-dir", str(tmp_path), "--device", "cpu"]
     )
     assert (tmp_path / "mlp-small" / "test_metrics.csv").exists()
+
+
+def test_cnn_gru_respects_physics_and_any_length(batch_folder: Path) -> None:
+    from coenergy.models import CNNGRURegressor
+
+    ds = load_dataset(batch_folder)
+    model = CNNGRURegressor(_stats(ds), channels=8, gru_hidden=8, gru_layers=1, hidden=16).eval()
+    for n_steps in (240, 120):
+        out = model(ds.temperature[:, :n_steps], ds.excitation[:, :n_steps])
+        assert out.indicators.shape == (60, 6)
+        checks = constraint_violations(out.indicators)
+        assert checks["max |HLC - sum(Hb)| / HLC"] < 1e-5
+        assert checks["share tau_n < tau_inf < tau_b"] == 1.0
+
+
+def test_sensor_noise() -> None:
+    from coenergy.training import SensorNoise
+
+    t = torch.full((500, 240), 10.0)
+    u = torch.zeros(500, 240)
+    u[:, ::2] = 5000.0
+    noise = SensorNoise(temperature_std=0.2, power_rel_std=0.05)
+    g1 = torch.Generator().manual_seed(3)
+    g2 = torch.Generator().manual_seed(3)
+    tn, un = noise.apply(t, u, g1)
+    tn2, _ = noise.apply(t, u, g2)
+    torch.testing.assert_close(tn, tn2)  # seeded: reproducible
+    assert abs((tn - t).std().item() - 0.2) < 0.01
+    assert (un[:, 1::2] == 0).all()  # no power appears where the heating is off
+    assert abs((un[:, ::2] / 5000 - 1).std().item() - 0.05) < 0.005
+
+
+def test_noisy_training_and_prediction(batch_folder: Path, tmp_path: Path) -> None:
+    from coenergy.experiments import RECIPES, run_experiment, standard_split
+    from coenergy.training import SensorNoise
+
+    ds = load_dataset(batch_folder)
+    sp, stats = standard_split(ds)
+    assert RECIPES["tcn-noise"].config().noise == SensorNoise()
+    model, hist = run_experiment("tcn-noise-small", ds, sp, stats, models_dir=tmp_path)
+    assert len(hist) == 2
+    noise = SensorNoise()
+    a = predict(model, ds, sp.test, noise=noise, seed=1).indicators
+    b = predict(model, ds, sp.test, noise=noise, seed=1).indicators
+    c = predict(model, ds, sp.test).indicators
+    torch.testing.assert_close(a, b)
+    assert not torch.allclose(a, c)
+
+
+def test_cli_cnn_gru_truncated(batch_folder: Path, tmp_path: Path) -> None:
+    from coenergy.cli import main
+
+    args = ["cnn-gru-small", "--data", str(batch_folder), "--models-dir", str(tmp_path)]
+    main([*args, "--device", "cpu", "--hours", "4"])
+    assert (tmp_path / "cnn-gru-small-4h" / "test_metrics.csv").exists()

@@ -30,11 +30,11 @@ src/coenergy/        Python package imported by the notebook
   config.py          constants, labels, data location
   data.py            typed loading of the simulations
   eda.py             exploratory statistics and figures
-  models.py          PyTorch models (TCN, MLP) with per-family physical heads
-  training.py        split, loss, GPU training loop, checkpoints and resume
+  models.py          PyTorch models (TCN, CNN-GRU, MLP) with per-family physical heads
+  training.py        split, loss, sensor noise, GPU training loop, checkpoints and resume
   experiments.py     named training recipes shared by the notebook and the CLI
   metrics.py         metrics per indicator and per family
-  identifiability.py errors and uncertainty against the solicitation protocol
+  identifiability.py errors, uncertainty and optimal protocol (k-NN surrogate)
   cli.py             `coenergy-train` command
 util_assessement.py  loader provided with the assessment (unchanged)
 notebooks/           executable report
@@ -116,3 +116,33 @@ uv run --no-sync coenergy-train tcn --hours 6
 They land in `models/tcn-2h/`, `models/tcn-4h/` and `models/tcn-6h/`, and resume after an
 interruption like any other run. Add `--epochs 15` for a quicker, slightly less accurate
 run. Section 5.5 uses whichever of these models exist.
+
+## Follow-up of the coEnergy preprint (Nassif et al., SSRN 6928008)
+
+The dataset reproduces phase 1 of the method in that paper, so the notebook now uses
+the paper's tools where they apply:
+
+* **Metrics**: every per-indicator table also reports `|e| p95`, the 95th percentile of
+  the absolute error (the paper's reliability metric). Section 5.7 checks that it grows
+  linearly with the RMSE across protocols (paper, Fig. 13).
+* **Optimal protocol** (section 5.6): a k-nearest-neighbour surrogate of the RMSE over
+  the protocol parameters (`identifiability.ProtocolSurrogate`), minimised per family
+  on one half of the test set and scored on the other (`identifiability.optimal_protocols`).
+  Runs from `tcn_test.csv.gz` in seconds, no GPU needed.
+* **Sensor noise** (section 5.8): `training.SensorNoise` adds Gaussian noise to `T_int`
+  (0.1 degC) and `U` (1 %) at every training step. `predict(..., noise=...)` evaluates any
+  model on noisy measurements with a fixed seed.
+* **CNN-GRU** (section 4.1): `models.CNNGRURegressor`, the paper's architecture, with the
+  same inputs and physical heads as the TCN.
+
+Two extra models feed sections 4.1 and 5.8. Train them on the GPU, then re-run the
+notebook (or set `TRAIN_EXTRA = True` in section 4.1 to train them from the notebook):
+
+```powershell
+uv run --no-sync coenergy-train cnn-gru     # about 1 h or more (the GRU is sequential)
+uv run --no-sync coenergy-train tcn-noise   # about 1 h, tested on noisy inputs
+```
+
+They land in `models/cnn-gru/` and `models/tcn-noise/`. Without them, those two
+sections print the command to run and the rest of the notebook is unaffected.
+Section 5.8 also writes `models/identifiabilite/tcn_noise_test.csv.gz`.
