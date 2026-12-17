@@ -167,3 +167,10 @@ def test_optimal_protocols_scores_on_held_out_half() -> None:
     assert list(table.index) == ["HLC", *idf.FAMILY_TARGETS]
     assert (table["gain (%)"] > 0).all()
     assert "protocole aléatoire" in trade.index
+
+
+def test_optimum_stability_one_row_per_seed_and_target() -> None:
+    errors, protocol = _fake(n=4000)
+    table = idf.optimum_stability(errors, protocol, targets=("famille HLC",), seeds=(0, 1), k=150)
+    assert len(table) == 2 and set(table["graine"]) == {0, 1}
+    assert table["puissance_kw"].min() > 6.5  # HLC error shrinks with power in _fake

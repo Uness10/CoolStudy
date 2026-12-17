@@ -631,6 +631,32 @@ def optimal_protocols(
     return pd.DataFrame(rows).T, trade_df
 
 
+def optimum_stability(
+    errors: TestErrors,
+    protocol: pd.DataFrame,
+    targets: Sequence[str] = ("HLC", *FAMILY_TARGETS),
+    seeds: Sequence[int] = tuple(range(8)),
+    params: Sequence[str] | None = None,
+    k: int = 500,
+) -> pd.DataFrame:
+    """Repeat :func:`optimal_protocols` over several random splits into halves.
+
+    A flat error landscape gives an optimum that moves from one split to the next
+    even if its gain stays similar. The spread of ``theta*`` over the seeds tells
+    which parameters are really pinned down by the data and which are not.
+
+    Returns:
+        Long table, one row per (seed, target): ``theta*``, the RMSE values and
+        the gain of :func:`optimal_protocols`.
+    """
+    rows = []
+    for seed in seeds:
+        table, _ = optimal_protocols(errors, protocol, targets, params, k, seed)
+        for target, row in table.iterrows():
+            rows.append({"graine": seed, "cible": target, **row.to_dict()})
+    return pd.DataFrame(rows)
+
+
 def calibration_table(errors: TestErrors) -> pd.DataFrame:
     """Quality of the predicted uncertainty, per indicator.
 

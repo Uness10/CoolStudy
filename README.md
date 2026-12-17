@@ -128,7 +128,8 @@ the paper's tools where they apply:
 * **Optimal protocol** (section 5.6): a k-nearest-neighbour surrogate of the RMSE over
   the protocol parameters (`identifiability.ProtocolSurrogate`), minimised per family
   on one half of the test set and scored on the other (`identifiability.optimal_protocols`).
-  Runs from `tcn_test.csv.gz` in seconds, no GPU needed.
+  `identifiability.optimum_stability` repeats this over several splits to show how
+  firmly the optimum is pinned down. Runs from `tcn_test.csv.gz`, no GPU needed.
 * **Sensor noise** (section 5.8): `training.SensorNoise` adds Gaussian noise to `T_int`
   (0.1 degC) and `U` (1 %) at every training step. `predict(..., noise=...)` evaluates any
   model on noisy measurements with a fixed seed.
