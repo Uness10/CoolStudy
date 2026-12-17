@@ -1,149 +1,166 @@
-# coEnergy assessment
+# Learning building thermal indicators from short heating tests
 
-Predicting building thermal indicators (HLC, Hb, time constants) from indoor
-temperature and heating power time series simulated for the `quentin_house` building.
+coEnergy internship assessment (PFE 2027). The goal is to estimate a building's
+thermal performance from **8 hours of indoor temperature and heating power**,
+then to study which heating protocols make each indicator identifiable.
 
-## Setup
+The deliverable is the executable report [`notebooks/assessment.ipynb`](notebooks/assessment.ipynb)
+(written in French). All the logic lives in a typed, tested Python package
+(`src/coenergy/`) that the notebook imports.
+
+## The problem in one paragraph
+
+Each of the 1,000,000 simulations used here (half of the `quentin_house` dataset) is
+a variant of the same heavy, externally insulated two-zone house, heated for 8 h by a
+pseudo-random on/off signal (PRBS). From the two time series $T_{int}(t)$ and $U(t)$ the
+model predicts six indicators:
+
+| Family | Indicators | Unit | Physical meaning |
+|---|---|---|---|
+| HLC | $HLC$ | W/K | Overall heat loss coefficient (heat lost per degree of temperature difference) |
+| Hb | $HLC_{ext}$, $HLC_{mit}$ | W/K | Split of the HLC between the outside and the adjacent rooms, with $HLC = HLC_{ext} + HLC_{mit}$ |
+| CDT | $\tau_b$, $\tau_n$, $\tau_\infty$ | h | Time constants describing the thermal inertia, with $\tau_n < \tau_\infty < \tau_b$ |
+
+The core difficulty is physical: the time constants (20 to 370 h) are 2 to 50 times
+longer than the test, so the building never gets close to steady state, and the HLC
+has to be inferred from the shape of the transient response alone.
+
+## Approach
+
+1. **Exploratory analysis.** Checks the physical constraints in the data and shows that
+   only 3 protocol parameters vary (heating power, minimum step length, probability of
+   heating on). Simple summaries and a 1R1C fit fail, so the information lies in the
+   dynamics.
+2. **Physics-constrained multi-output model.** A temporal convolutional network (TCN)
+   reads five input channels ($T$, $U$, $dT/dt$, elapsed time, cumulative energy). One
+   output head per family enforces the constraints *by construction*: the HLC is the
+   sum of its predicted components, and the time constants are built as positive
+   increments. Each head also predicts a log-variance (Gaussian likelihood loss), so the
+   model reports its own calibrated uncertainty.
+3. **Identifiability study.** The protocol is drawn independently of the building, so
+   the test set behaves like a controlled experiment. The study measures how errors
+   depend on each protocol parameter, the HLC vs inertia trade-off, the effect of test
+   duration, and the robustness to sensor noise.
+4. **Alignment with coEnergy's research.** The study reuses the tools of Nassif et al.
+   (SSRN 6928008): the 95th-percentile error metric, a k-nearest-neighbour surrogate of
+   the RMSE to choose the excitation, noise-augmented training, and their CNN-GRU
+   architecture as a comparison.
+
+## Key results
+
+| Result | Evidence |
+|---|---|
+| The TCN beats both baselines on every family: R² of 0.41 to 0.48 per family, median error of about 10 % on the HLC | §4 |
+| A CNN-GRU with 4× fewer parameters reaches exactly the same score: the ceiling comes from the information in 8 h of data, not from the architecture | §4.1 |
+| $HLC_{ext}$ is well identified (R² 0.72), the HLC and time constants moderately (0.43 to 0.48), and $HLC_{mit}$ is not identifiable (0.09) without measuring the adjacent room | §4, §5.9 |
+| Test duration is the main lever: HLC R² rises from 0.09 at 2 h to 0.43 at 8 h and is not saturated yet | §5.5 |
+| Heating power (4 to 8 kW) has no effect, and protocol shape mostly matters for avoiding one bad region (short steps with a low heating rate) | §5.1, §5.2 |
+| The surrogate optimum is a *region* rather than a point (steps ≥ ~0.75 h, heating on 60 to 80 % of the time), checked across 8 random splits | §5.6 |
+| 0.1 °C of sensor noise makes a model trained on clean data collapse (R² < 0); noise-aware training recovers part of the accuracy and keeps the uncertainty calibrated | §5.8 |
+
+Operational recommendations and limitations are in §6.
+
+## Repository layout
+
+```
+notebooks/assessment.ipynb   executable report (French)
+src/coenergy/
+  config.py                  constants, labels, data location
+  data.py                    typed loading of the simulations (reads the zips directly)
+  eda.py                     exploratory statistics and figures
+  models.py                  TCN, CNN-GRU and MLP with physics-constrained heads
+  training.py                split, loss, sensor noise, GPU training loop, checkpoints
+  experiments.py             named training recipes shared by the notebook and the CLI
+  metrics.py                 metrics per indicator and per family (incl. RMSE and p95)
+  identifiability.py         protocol sensitivity, k-NN surrogate, calibration, figures
+  cli.py                     `coenergy-train` command
+tests/                       unit tests on synthetic data (no dataset needed)
+models/                      trained weights and saved test predictions
+util_assessement.py          loader provided with the assessment (unchanged)
+```
+
+## Quick start
+
+Requires [uv](https://docs.astral.sh/uv/) and Python 3.11 or later.
 
 ```bash
-uv sync                      # creates .venv from uv.lock (runtime + dev tools)
-uv run jupyter lab           # open notebooks/assessment.ipynb
-uv run pytest                # unit tests (synthetic data, no dataset needed)
+uv sync              # create .venv from uv.lock
+uv run pytest        # 32 unit tests, CPU only, a few seconds
+uv run jupyter lab   # open notebooks/assessment.ipynb
 ```
+
+**The notebook does not need a GPU to be re-run.** The trained weights are stored
+in `models/<recipe>/model.pt` and are reloaded instead of retrained, so a full
+"Restart & Run All" works on CPU; most of the time goes into predicting the test set.
+
+The identifiability analysis can even be redone without the dataset:
+`models/identifiabilite/tcn_test.csv.gz` (and `tcn_noise_test.csv.gz`) hold the test
+predictions, predicted uncertainties and protocol descriptors.
 
 ## Data
 
-The simple option is to leave the Google Drive zips
-(`RT2012ITElourd_2Z_m03d02_h08_dur8h_dt2min-*.zip`) in the project root. The loader
-reads the batches straight from the archives, so nothing needs to be unpacked, and
-batches that appear in several zips are counted once.
+Leave the Google Drive archives (`RT2012ITElourd_2Z_m03d02_h08_dur8h_dt2min-*.zip`) in
+the project root. The loader reads the batches straight from the zips, with no
+extraction, and counts batches shared by several archives only once.
 
-You can also unpack the batches to
+Alternatives: unpack the batches to
 `data/quentin_house/RT2012ITElourd_2Z_m03d02_h08_dur8h_dt2min/batch_*.pt`, or point the
-`COENERGY_DATA_DIR` environment variable at another folder. An unpacked folder takes
+`COENERGY_DATA_DIR` environment variable to another folder. An unpacked folder takes
 priority over the zips.
 
-## Layout
+## Training the models (GPU)
 
-```
-src/coenergy/        Python package imported by the notebook
-  config.py          constants, labels, data location
-  data.py            typed loading of the simulations
-  eda.py             exploratory statistics and figures
-  models.py          PyTorch models (TCN, CNN-GRU, MLP) with per-family physical heads
-  training.py        split, loss, sensor noise, GPU training loop, checkpoints and resume
-  experiments.py     named training recipes shared by the notebook and the CLI
-  metrics.py         metrics per indicator and per family
-  identifiability.py errors, uncertainty and optimal protocol (k-NN surrogate)
-  cli.py             `coenergy-train` command
-util_assessement.py  loader provided with the assessment (unchanged)
-notebooks/           executable report
-models/              trained models, one folder per recipe (created by training)
-tests/               unit tests
-```
+All models are trained with the same command, either from a terminal (recommended
+for long runs) or from the notebook (`RETRAIN = True`).
 
-## Training on a GPU (Windows, NVIDIA)
-
-The `uv.lock` pins the standard PyPI wheel of PyTorch, which is CPU-only on Windows.
-Swap in the CUDA build once, then run every command with `--no-sync` so that uv does
-not put the CPU wheel back.
+| Recipe | Model | Used in | Time on a recent GPU |
+|---|---|---|---|
+| `mlp` | dense baseline | §4 | a few minutes |
+| `tcn` | main model | §4, §5 | about 1 h |
+| `tcn --hours 2/4/6` | TCN on truncated tests | §5.5 | under 1 h each |
+| `cnn-gru` | architecture of the coEnergy paper | §4.1 | about 1 h |
+| `tcn-noise` | TCN trained with sensor noise (0.1 °C on $T$, 1 % on $U$) | §5.8 | about 1 h |
 
 ```powershell
-uv sync
+uv run --no-sync coenergy-train tcn
+uv run --no-sync coenergy-train tcn --hours 4
+uv run --no-sync coenergy-train tcn-noise
+```
+
+Each run writes `models/<recipe>/model.pt` (best validation epoch) and
+`test_metrics.csv`. Engineering choices worth knowing:
+
+* **Resumable training.** The full state is saved after every epoch in
+  `last_state.pt`. If a run stops (closed window, reboot, `Ctrl+C`), the same command
+  resumes after the last finished epoch. Add `--retrain` to start from scratch.
+* **Fast data path.** The training set (about 2 GB) is copied once to GPU memory when
+  enough is free, otherwise it is streamed from RAM. Mixed precision is on by default,
+  while the physical heads and the loss stay in float32.
+* **Useful options:** `--epochs`, `--batch-size` (lower it if the GPU runs out of
+  memory), `--lr`, `--max-minutes`, `--max-batches` (quick test on less data),
+  `--device cpu`, `--no-amp`.
+* **Quick CPU check of the whole pipeline:**
+  `uv run coenergy-train tcn-small --max-batches 1 --device cpu`.
+
+### CUDA on Windows
+
+`uv.lock` pins the standard PyPI wheel of PyTorch, which is CPU-only on Windows. Swap
+in the CUDA build once, then run every command with `--no-sync` so that uv does not
+reinstall the CPU wheel:
+
+```powershell
 uv pip install torch --index-url https://download.pytorch.org/whl/cu132 --reinstall-package torch
 uv run --no-sync python -c "import torch; print(torch.cuda.is_available(), torch.cuda.get_device_name(0))"
 ```
 
-The last line must print `True` and the name of your GPU. If it prints `False`, update
-the NVIDIA driver. PyTorch 2.15 is built for CUDA 13 and no longer supports
-GTX 10xx (Pascal) or older cards: on such a card install the previous release instead
-with `uv pip install "torch==2.14.*" --index-url https://download.pytorch.org/whl/cu126 --reinstall-package torch`.
+The last line must print `True` and the GPU name; if not, update the NVIDIA driver.
+PyTorch 2.15 targets CUDA 13 and no longer supports GTX 10xx (Pascal) cards. On those,
+install `"torch==2.14.*"` from the `cu126` index instead.
 
-Then either train from the notebook:
+## Reference
 
-```powershell
-uv run --no-sync jupyter lab        # run notebooks/assessment.ipynb top to bottom
-```
-
-or from a terminal, which is safer for a long run (the notebook then just reloads the
-result):
-
-```powershell
-uv run --no-sync coenergy-train mlp   # baseline, a few minutes
-uv run --no-sync coenergy-train tcn   # main model, about 1 h on a recent GPU
-```
-
-What to expect:
-
-* Each model is written to `models/<recipe>/model.pt` (weights of the best validation
-  epoch), with `test_metrics.csv` when trained from the terminal.
-* The full training state is saved after every epoch in `models/<recipe>/last_state.pt`.
-  If the run stops (closed window, reboot, `Ctrl+C`), run the same command or cell
-  again: it resumes after the last finished epoch.
-* Re-running the notebook reloads `model.pt` instead of training again. Set
-  `RETRAIN = True` in the notebook, or pass `--retrain`, to start from scratch.
-* The training data (about 2 GB) is copied to GPU memory when at least twice that is
-  free, otherwise it is streamed from RAM. Mixed precision is on by default.
-* If the GPU runs out of memory, lower the batch size: `--batch-size 512` (or
-  `run_experiment("tcn", ..., batch_size=512)` in the notebook). Useful options:
-  `--epochs`, `--lr`, `--max-minutes`, `--max-batches` (quick test on fewer data),
-  `--device cpu`, `--no-amp`.
-* Train and evaluate on the same data: the notebook loads all available batches
-  (`MAX_BATCHES = None`), and so does the command by default, so both use the same
-  80 / 10 / 10 split.
-
-Quick check on CPU, without the GPU: `uv run pytest` trains tiny models on synthetic
-data, and `uv run coenergy-train tcn-small --max-batches 1 --device cpu` runs the
-whole pipeline on one batch.
-
-## Identifiability study (notebook section 5)
-
-Section 5 reuses the trained `tcn` model: it only predicts the test set, so it runs in a
-few minutes. It also writes `models/identifiabilite/tcn_test.csv.gz` (test predictions,
-predicted uncertainties and protocol descriptors), which is enough to redo the analysis
-without the dataset or a GPU.
-
-The test-duration study (section 5.5) needs three more models, trained on the first
-2, 4 and 6 hours of each series. Train them from a terminal on the GPU, then re-run the
-notebook:
-
-```powershell
-uv run --no-sync coenergy-train tcn --hours 2
-uv run --no-sync coenergy-train tcn --hours 4
-uv run --no-sync coenergy-train tcn --hours 6
-```
-
-They land in `models/tcn-2h/`, `models/tcn-4h/` and `models/tcn-6h/`, and resume after an
-interruption like any other run. Add `--epochs 15` for a quicker, slightly less accurate
-run. Section 5.5 uses whichever of these models exist.
-
-## Follow-up of the coEnergy preprint (Nassif et al., SSRN 6928008)
-
-The dataset reproduces phase 1 of the method in that paper, so the notebook now uses
-the paper's tools where they apply:
-
-* **Metrics**: every per-indicator table also reports `|e| p95`, the 95th percentile of
-  the absolute error (the paper's reliability metric). Section 5.7 checks that it grows
-  linearly with the RMSE across protocols (paper, Fig. 13).
-* **Optimal protocol** (section 5.6): a k-nearest-neighbour surrogate of the RMSE over
-  the protocol parameters (`identifiability.ProtocolSurrogate`), minimised per family
-  on one half of the test set and scored on the other (`identifiability.optimal_protocols`).
-  `identifiability.optimum_stability` repeats this over several splits to show how
-  firmly the optimum is pinned down. Runs from `tcn_test.csv.gz`, no GPU needed.
-* **Sensor noise** (section 5.8): `training.SensorNoise` adds Gaussian noise to `T_int`
-  (0.1 degC) and `U` (1 %) at every training step. `predict(..., noise=...)` evaluates any
-  model on noisy measurements with a fixed seed.
-* **CNN-GRU** (section 4.1): `models.CNNGRURegressor`, the paper's architecture, with the
-  same inputs and physical heads as the TCN.
-
-Two extra models feed sections 4.1 and 5.8. Train them on the GPU, then re-run the
-notebook (or set `TRAIN_EXTRA = True` in section 4.1 to train them from the notebook):
-
-```powershell
-uv run --no-sync coenergy-train cnn-gru     # about 1 h or more (the GRU is sequential)
-uv run --no-sync coenergy-train tcn-noise   # about 1 h, tested on noisy inputs
-```
-
-They land in `models/cnn-gru/` and `models/tcn-noise/`. Without them, those two
-sections print the command to run and the rest of the notebook is unaffected.
-Section 5.8 also writes `models/identifiabilite/tcn_noise_test.csv.gz`.
+R. Nassif, S. Guernouti, P. Stabat, M. Cohen, *Building-specific excitation
+optimization and simulation-driven machine learning for rapid in situ identification
+of the heat loss coefficient*, preprint, SSRN 6928008, 2026. The assessment dataset
+corresponds to phase 1 (off-site design of experiments) of this method. §6.4 of the
+notebook discusses how this work would extend to the full pipeline.
